@@ -183,17 +183,9 @@ fn digest(unread: &Unread, program: &str) -> String {
     if unread.omitted > 0 {
         let _ = write!(text, "\n({} older unread not shown)", unread.omitted);
     }
+    let now = Timestamp::now();
     for m in &unread.newest {
-        let _ = write!(
-            text,
-            "\n#{} thread {} [{}/{}] {}: {}",
-            m.id,
-            m.thread,
-            m.topic,
-            m.kind,
-            m.author(),
-            excerpt(&m.body)
-        );
+        let _ = write!(text, "\n{}: {}", m.header(now), excerpt(&m.body));
     }
     text
 }

@@ -54,10 +54,11 @@ pub struct Message {
     /// `None` is the person at the keyboard.
     pub author: Option<AgentId>,
     pub body: String,
+    pub at: Timestamp,
 }
 
 impl Message {
-    const COLUMNS: &str = "id, COALESCE(thread, id), topic, kind, author, body";
+    const COLUMNS: &str = "id, COALESCE(thread, id), topic, kind, author, body, at";
 
     fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
         Ok(Self {
@@ -67,11 +68,15 @@ impl Message {
             kind: row.get(3)?,
             author: row.get(4)?,
             body: row.get(5)?,
+            at: row.get(6)?,
         })
     }
 
-    pub fn author(&self) -> &str {
-        self.author.as_ref().map_or("human", AgentId::short)
+    /// Everything but the body, on one line.
+    pub fn header(&self, now: Timestamp) -> String {
+        let Self { id, thread, topic, kind, author, at, .. } = self;
+        let author = author.as_ref().map_or("human", AgentId::short);
+        format!("#{id} thread {thread} [{topic}/{kind}] {author}, {}", at.age(now))
     }
 }
 

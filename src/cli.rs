@@ -198,9 +198,9 @@ fn poll<T>(limit: Duration, mut attempt: impl FnMut() -> Result<Option<T>>) -> R
 }
 
 fn write_messages(out: &mut impl Write, messages: &[Message]) -> Result<()> {
+    let now = Timestamp::now();
     for m in messages {
-        let (author, body) = (m.author(), &m.body);
-        writeln!(out, "#{} thread {} [{}/{}] {author}\n{body}\n", m.id, m.thread, m.topic, m.kind)?;
+        writeln!(out, "{}\n{}\n", m.header(now), m.body)?;
     }
     Ok(())
 }

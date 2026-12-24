@@ -115,6 +115,17 @@ impl Timestamp {
     pub fn since(self, earlier: Self) -> Duration {
         Duration::from_millis(self.0.saturating_sub(earlier.0).try_into().unwrap_or(0))
     }
+
+    /// How long before `now` this was, in its largest whole unit.
+    pub fn age(self, now: Self) -> String {
+        let minutes = now.since(self).as_secs() / 60;
+        match minutes {
+            0 => "just now".to_owned(),
+            1..60 => format!("{minutes}m ago"),
+            60..1440 => format!("{}h ago", minutes / 60),
+            _ => format!("{}d ago", minutes / 1440),
+        }
+    }
 }
 
 impl std::ops::Add<Duration> for Timestamp {
@@ -164,6 +175,23 @@ mod tests {
     fn short_names_respect_character_boundaries() {
         assert_eq!(AgentId::from("éééééééééé".to_owned()).short(), "éééééééé");
         assert_eq!(AgentId::from("abc".to_owned()).short(), "abc");
+    }
+
+    #[test]
+    fn ages_use_the_largest_whole_unit() {
+        let now = Timestamp::now();
+        for (seconds, age) in [
+            (59, "just now"),
+            (60, "1m ago"),
+            (3599, "59m ago"),
+            (3600, "1h ago"),
+            (86_399, "23h ago"),
+            (86_400, "1d ago"),
+            (86_400 * 200, "200d ago"),
+        ] {
+            assert_eq!((now - Duration::from_secs(seconds)).age(now), age);
+        }
+        assert_eq!((now + Duration::from_secs(90)).age(now), "just now");
     }
 
     #[test]

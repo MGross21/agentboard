@@ -292,7 +292,9 @@ fn messages_reach_each_other_agent_once() {
     sandbox.stdout(Some("reader"), &["post", "api", "mine"]);
     assert!(sandbox.event("reader", "PostToolUse").is_null());
     sandbox.stdout(None, &["post", "api", "from a person"]);
-    assert!(context(&sandbox.event("reader", "PostToolUse")).contains("human: from a person"));
+    assert!(
+        context(&sandbox.event("reader", "PostToolUse")).contains("human, just now: from a person")
+    );
 }
 
 #[test]
