@@ -159,6 +159,74 @@ fn a_claim_blocks_others_until_the_session_ends() {
 }
 
 #[test]
+fn claims_end_with_the_turn() {
+    let sandbox = Sandbox::new();
+    sandbox.edit("alpha", "a.rs");
+    assert!(sandbox.event("alpha", "Stop").is_null());
+    assert!(sandbox.edit("beta", "a.rs").is_null());
+    assert!(sandbox.stdout(None, &["agents"]).contains("alpha"));
+}
+
+#[test]
+fn waiting_claims_the_file_once_it_is_free() {
+    let sandbox = Sandbox::new();
+    sandbox.edit("alpha", "a.rs");
+    let waiter = sandbox.command(Some("beta")).args(["claim", "--wait", "a.rs"]).spawn().unwrap();
+    thread::sleep(Duration::from_millis(700));
+    assert!(sandbox.stdout(None, &["claims"]).starts_with("alpha"));
+
+    sandbox.event("alpha", "Stop");
+    let out = waiter.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(denied(&sandbox.edit("alpha", "a.rs")));
+}
+
+#[test]
+fn claims_outlive_the_turn_while_background_work_runs() {
+    let sandbox = Sandbox::new();
+    sandbox.edit("alpha", "a.rs");
+    sandbox.hook(&json!({
+        "session_id": "alpha", "cwd": sandbox.repo(), "hook_event_name": "Stop",
+        "background_tasks": [{ "id": "1", "type": "subagent" }],
+    }));
+    assert!(denied(&sandbox.edit("beta", "a.rs")));
+}
+
+#[test]
+fn waiting_shows_each_new_message_once() {
+    let sandbox = Sandbox::new();
+    sandbox.event("asker", "SessionStart");
+    sandbox.stdout(Some("asker"), &["post", "api", "which name?", "--kind", "question"]);
+    let waiter = sandbox.command(Some("asker")).args(["read", "--wait"]).spawn().unwrap();
+    thread::sleep(Duration::from_millis(400));
+    sandbox.stdout(Some("other"), &["post", "api", "get_price", "--thread", "1"]);
+    let answer = String::from_utf8(waiter.wait_with_output().unwrap().stdout).unwrap();
+    assert!(answer.contains("get_price") && !answer.contains("which name?"), "{answer}");
+    assert!(sandbox.event("asker", "PostToolUse").is_null());
+}
+
+#[test]
+fn new_agents_are_told_about_earlier_notes() {
+    let sandbox = Sandbox::new();
+    assert!(!context(&sandbox.event("first", "SessionStart")).contains("earlier"));
+    sandbox.stdout(Some("first"), &["post", "api", "x"]);
+    assert!(context(&sandbox.event("second", "SessionStart")).contains("agentboard read"));
+}
+
+#[test]
+fn only_the_boards_own_commands_skip_the_permission_prompt() {
+    let sandbox = Sandbox::new();
+    let run = |command: &str| {
+        sandbox.hook(&json!({
+            "session_id": "alpha", "cwd": sandbox.repo(), "hook_event_name": "PreToolUse",
+            "tool_name": "Bash", "tool_input": { "command": command },
+        }))
+    };
+    assert_eq!(run("agentboard read")["permissionDecision"], "allow");
+    assert!(run("agentboard read; rm x").is_null());
+}
+
+#[test]
 fn an_abandoned_claim_lapses() {
     let sandbox = Sandbox::new();
     let ttl = Duration::from_secs(1);
@@ -256,10 +324,10 @@ fn replies_join_the_thread_they_answer() {
 #[test]
 fn only_the_holder_or_a_person_can_release_a_claim() {
     let sandbox = Sandbox::new();
-    sandbox.stdout(Some("alpha"), &["claim", "a.rs", "b.rs"]);
+    sandbox.stdout(Some("alpha"), &["claim", "a.rs", "b.rs", "c.rs"]);
     assert!(!sandbox.cli(Some("beta"), &["claim", "a.rs"]).status.success());
     assert!(!sandbox.cli(Some("beta"), &["release", "a.rs"]).status.success());
-    sandbox.stdout(Some("alpha"), &["release", "a.rs"]);
+    sandbox.stdout(Some("alpha"), &["release", "a.rs", "c.rs"]);
     sandbox.stdout(None, &["release", "b.rs"]);
     assert_eq!(sandbox.stdout(None, &["claims"]), "");
 }

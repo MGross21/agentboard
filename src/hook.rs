@@ -6,12 +6,13 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, de::IgnoredAny};
 use serde_json::{Value, json};
 
 use crate::{
     board::{Board, Holder, Outcome, Unread},
     model::{AgentId, Timestamp},
+    shell,
     workspace::{Target, Workspace},
 };
 
@@ -29,6 +30,9 @@ pub struct Payload {
     hook_event_name: String,
     tool_name: Option<String>,
     tool_input: Option<ToolInput>,
+    /// Work still running when the turn ends.
+    #[serde(default)]
+    background_tasks: Vec<IgnoredAny>,
 }
 
 /// Other tools may use these names for values that are not strings.
@@ -49,28 +53,45 @@ impl Payload {
     pub fn handle(&self, board: &mut Board, program: &str) -> Result<Option<Value>> {
         let event = self.hook_event_name.as_str();
         match event {
-            "PreToolUse" => self.claim(board),
+            "PreToolUse" if self.runs_only(program) => Ok(Some(allow())),
+            "PreToolUse" => self.claim(board, program),
             "PostToolUse" | "UserPromptSubmit" => {
                 let unread = self.check_in(board)?;
                 Ok(unread.map(|unread| context(event, &digest(&unread, program))))
             }
             "SessionStart" => {
                 let mut text = format!(
-                    "You are agent {} on the agent board. Its command is: {program}",
+                    "You are agent {} on the agent board. Its command is: {program}\n\
+                     Other agents may be changing these files too. Your edit tools claim a file \
+                     automatically; before changing one through the shell, run: \
+                     {program} claim FILE",
                     self.session_id.short()
                 );
                 if let Some(unread) = self.check_in(board)? {
                     text.push('\n');
                     text.push_str(&digest(&unread, program));
+                } else if board.has_messages(&Workspace::containing(&self.cwd)?.repo)? {
+                    let _ = write!(text, "\nSee what earlier agents noted with: {program} read");
                 }
                 Ok(Some(context(event, &text)))
             }
+            "Stop" if !self.background_tasks.is_empty() => Ok(None),
+            "Stop" => board.release_all(&self.session_id).map(|()| None),
             "SessionEnd" => board.check_out(&self.session_id).map(|()| None),
             _ => Ok(None),
         }
     }
 
-    fn claim(&self, board: &mut Board) -> Result<Option<Value>> {
+    fn runs_only(&self, program: &str) -> bool {
+        self.tool_name.as_deref() == Some("Bash")
+            && self
+                .tool_input
+                .as_ref()
+                .and_then(|input| input.command.as_ref()?.as_str())
+                .is_some_and(|command| shell::runs_only(program, command))
+    }
+
+    fn claim(&self, board: &mut Board, program: &str) -> Result<Option<Value>> {
         let targets = self
             .edited_files()
             .into_iter()
@@ -84,7 +105,7 @@ impl Payload {
         let outcome = session.claim(&targets)?;
         session.commit()?;
         Ok(match outcome {
-            Outcome::Held(holder) => Some(deny(&holder)),
+            Outcome::Held(holder) => Some(deny(&holder, program)),
             Outcome::Granted { elsewhere } if elsewhere.is_empty() => None,
             Outcome::Granted { elsewhere } => Some(context("PreToolUse", &merge_note(&elsewhere))),
         })
@@ -125,12 +146,18 @@ fn context(event: &str, text: &str) -> Value {
     json!({ "hookSpecificOutput": { "hookEventName": event, "additionalContext": text } })
 }
 
-fn deny(Holder { agent, path, expires }: &Holder) -> Value {
+/// Skips the permission prompt; the user's own deny and ask rules still apply.
+fn allow() -> Value {
+    json!({
+        "hookSpecificOutput": { "hookEventName": "PreToolUse", "permissionDecision": "allow" }
+    })
+}
+
+fn deny(Holder { agent, path, expires }: &Holder, program: &str) -> Value {
     let minutes = expires.since(Timestamp::now()).as_secs().div_ceil(60).max(1);
     let reason = format!(
-        "{path} is claimed by agent {} (lapses after about {minutes} min without activity). \
-         Work on something else, or post a question on the agent board. \
-         Do not edit it through the shell.",
+        "{path} is claimed by agent {} until its turn ends, or about {minutes} min without \
+         activity. Do other work first, then wait for it with: {program} claim --wait FILE. Do not edit it through the shell.",
         agent.short()
     );
     json!({

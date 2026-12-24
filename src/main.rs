@@ -2,6 +2,7 @@ mod board;
 mod cli;
 mod hook;
 mod model;
+mod shell;
 mod workspace;
 
 use std::{io, process::ExitCode};

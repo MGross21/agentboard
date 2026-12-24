@@ -174,6 +174,11 @@ impl Board {
         Ok(Session { tx, agent, repo: &workspace.repo, now, ttl })
     }
 
+    pub fn release_all(&self, agent: &AgentId) -> Result<()> {
+        self.db.execute("DELETE FROM claims WHERE agent = ?1", params![agent])?;
+        Ok(())
+    }
+
     /// Releases everything `agent` holds and clears out stale records.
     pub fn check_out(&mut self, agent: &AgentId) -> Result<()> {
         let now = Timestamp::now();
@@ -227,6 +232,14 @@ impl Board {
             Message::from_row,
         )?;
         oldest_first(rows)
+    }
+
+    pub fn has_messages(&self, repo: &str) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE repo = ?1)",
+            params![repo],
+            |r| r.get(0),
+        )?)
     }
 
     pub fn claims(&self, repo: &str) -> Result<Vec<Claim>> {

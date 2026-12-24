@@ -2,20 +2,24 @@ use std::{
     env,
     io::{self, BufWriter, Read, Write},
     path::{Path, PathBuf},
-    time::Duration,
+    thread,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 
 use crate::{
-    board::{Board, Draft, Filter, Outcome},
+    board::{Board, Draft, Filter, Message, Outcome},
     hook::Payload,
     model::{AgentId, Body, Kind, Timestamp},
     workspace::{Target, Workspace},
 };
 
 const DEFAULT_TTL: Duration = Duration::from_mins(15);
+/// Under the two minutes Claude Code gives a shell command.
+const MAX_WAIT: Duration = Duration::from_secs(100);
+const POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 const ENVIRONMENT: &str = "\
 Environment:
@@ -49,6 +53,9 @@ enum Command {
         thread: Option<i64>,
         #[arg(long)]
         topic: Option<String>,
+        /// Wait up to 100 seconds for new messages from other agents, and show only those
+        #[arg(long, conflicts_with_all = ["thread", "topic"])]
+        wait: bool,
         #[command(flatten)]
         page: Page,
     },
@@ -66,9 +73,15 @@ enum Command {
     Claim {
         #[arg(required = true)]
         paths: Vec<PathBuf>,
+        /// If another agent holds one, wait up to 100 seconds for it
+        #[arg(long)]
+        wait: bool,
     },
-    /// Give up a claim
-    Release { path: PathBuf },
+    /// Give up claims
+    Release {
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+    },
     /// Handle a hook event, given as JSON on stdin
     Hook,
 }
@@ -93,13 +106,24 @@ pub fn run() -> Result<()> {
             let id = board.post(me.as_ref(), &here()?.repo, &draft)?;
             writeln!(out, "posted #{id}")?;
         }
-        Command::Read { thread, topic, page } => {
+        Command::Read { wait: true, page, .. } => {
+            let me = me.context("only agents can wait for messages; set AGENTBOARD_AGENT")?;
+            let here = here()?;
+            let unread = poll(MAX_WAIT, || {
+                let session = board.check_in(&me, &here)?;
+                let unread = session.take_unread(page.limit)?;
+                session.commit()?;
+                Ok(unread)
+            })?;
+            write_messages(&mut out, &unread.context("no new messages")?.newest)?;
+        }
+        Command::Read { thread, topic, wait: false, page } => {
             let filter = Filter { thread, topic, text: None };
-            write_messages(&mut out, &board, &here()?.repo, &filter, &page)?;
+            write_messages(&mut out, &board.messages(&here()?.repo, &filter, page.limit)?)?;
         }
         Command::Search { text, page } => {
             let filter = Filter { text: Some(text), ..Filter::default() };
-            write_messages(&mut out, &board, &here()?.repo, &filter, &page)?;
+            write_messages(&mut out, &board.messages(&here()?.repo, &filter, page.limit)?)?;
         }
         Command::Claims => {
             let now = Timestamp::now();
@@ -116,21 +140,37 @@ pub fn run() -> Result<()> {
                 writeln!(out, "{}  {}  seen {ago}s ago", agent.id.short(), agent.tree)?;
             }
         }
-        Command::Claim { paths } => {
+        Command::Claim { paths, wait } => {
             let me = me.context("only agents hold claims; set AGENTBOARD_AGENT")?;
             let targets = paths.iter().map(|p| Target::new(&cwd, p)).collect::<Result<Vec<_>>>()?;
             let here = here()?;
-            let session = board.check_in(&me, &here)?;
-            let outcome = session.claim(&targets)?;
-            session.commit()?;
-            if let Outcome::Held(holder) = outcome {
+            let mut holder = None;
+            let claimed = poll(if wait { MAX_WAIT } else { Duration::ZERO }, || {
+                let session = board.check_in(&me, &here)?;
+                let outcome = session.claim(&targets)?;
+                session.commit()?;
+                Ok(match outcome {
+                    Outcome::Granted { .. } => Some(()),
+                    Outcome::Held(by) => {
+                        holder = Some(by);
+                        None
+                    }
+                })
+            })?;
+            if let (None, Some(holder)) = (claimed, holder) {
                 bail!("{} is claimed by agent {}", holder.path, holder.agent.short());
             }
-            writeln!(out, "claimed")?;
+            writeln!(out, "claimed; read again before editing")?;
         }
-        Command::Release { path } => {
-            if !board.release(me.as_ref(), &Target::new(&cwd, &path)?)? {
-                bail!("no claim of yours on {}", path.display());
+        Command::Release { paths } => {
+            let mut missed = Vec::new();
+            for path in &paths {
+                if !board.release(me.as_ref(), &Target::new(&cwd, path)?)? {
+                    missed.push(path.display().to_string());
+                }
+            }
+            if !missed.is_empty() {
+                bail!("no claim of yours on {}", missed.join(", "));
             }
             writeln!(out, "released")?;
         }
@@ -145,14 +185,20 @@ pub fn run() -> Result<()> {
     Ok(out.flush()?)
 }
 
-fn write_messages(
-    out: &mut impl Write,
-    board: &Board,
-    repo: &str,
-    filter: &Filter,
-    page: &Page,
-) -> Result<()> {
-    for m in board.messages(repo, filter, page.limit)? {
+/// Calls `attempt` until it returns something or `limit` has passed, and at least once.
+fn poll<T>(limit: Duration, mut attempt: impl FnMut() -> Result<Option<T>>) -> Result<Option<T>> {
+    let deadline = Instant::now() + limit;
+    loop {
+        let found = attempt()?;
+        if found.is_some() || Instant::now() >= deadline {
+            return Ok(found);
+        }
+        thread::sleep(POLL_INTERVAL);
+    }
+}
+
+fn write_messages(out: &mut impl Write, messages: &[Message]) -> Result<()> {
+    for m in messages {
         let (author, body) = (m.author(), &m.body);
         writeln!(out, "#{} thread {} [{}/{}] {author}\n{body}\n", m.id, m.thread, m.topic, m.kind)?;
     }
