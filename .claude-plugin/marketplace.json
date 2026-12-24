@@ -1,0 +1,14 @@
+{
+  "name": "agentboard",
+  "owner": {
+    "name": "Michael Gross"
+  },
+  "description": "Let your AI coding agents work side by side without stepping on each other.",
+  "plugins": [
+    {
+      "name": "agentboard",
+      "source": "./",
+      "description": "Let your AI coding agents work side by side without stepping on each other."
+    }
+  ]
+}

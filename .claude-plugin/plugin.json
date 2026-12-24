@@ -1,0 +1,17 @@
+{
+  "name": "agentboard",
+  "displayName": "Agentboard",
+  "version": "0.1.0",
+  "description": "Let your AI coding agents work side by side without stepping on each other.",
+  "author": {
+    "name": "Michael Gross"
+  },
+  "repository": "https://github.com/MGross21/agentboard",
+  "license": "MIT",
+  "keywords": [
+    "multi-agent",
+    "teamwork",
+    "coordination",
+    "parallel"
+  ]
+}

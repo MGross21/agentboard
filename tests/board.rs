@@ -1,0 +1,290 @@
+//! Every step runs the board as its own process, the way agents' hooks do.
+
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+    thread,
+    time::Duration,
+};
+
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+struct Sandbox {
+    root: TempDir,
+}
+
+impl Sandbox {
+    fn new() -> Self {
+        let sandbox = Self { root: tempfile::tempdir().unwrap() };
+        fs::create_dir(sandbox.repo()).unwrap();
+        sandbox.git(&["init", "-q"]);
+        sandbox.git(&["commit", "-q", "--allow-empty", "-m", "x"]);
+        sandbox
+    }
+
+    fn repo(&self) -> PathBuf {
+        self.root.path().join("repo")
+    }
+
+    fn db(&self) -> PathBuf {
+        self.root.path().join("state/board.db")
+    }
+
+    fn git(&self, args: &[&str]) {
+        let status = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(self.repo())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    fn command(&self, agent: Option<&str>) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_agentboard"));
+        command
+            .current_dir(self.repo())
+            .env("AGENTBOARD_DB", self.db())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for name in [
+            "AGENTBOARD_AGENT",
+            "AGENTBOARD_TTL",
+            "CLAUDE_CODE_SESSION_ID",
+            "CODEX_THREAD_ID",
+            "PLUGIN_ROOT",
+        ] {
+            command.env_remove(name);
+        }
+        if let Some(agent) = agent {
+            command.env("CLAUDE_CODE_SESSION_ID", agent);
+        }
+        command
+    }
+
+    fn cli(&self, agent: Option<&str>, args: &[&str]) -> Output {
+        self.command(agent).args(args).output().unwrap()
+    }
+
+    fn stdout(&self, agent: Option<&str>, args: &[&str]) -> String {
+        let out = self.cli(agent, args);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    fn hook_with(&self, ttl: Duration, input: &Value) -> Value {
+        let mut command = self.command(None);
+        command.arg("hook").env("AGENTBOARD_TTL", ttl.as_secs().to_string());
+        let out = pipe(command, input.to_string().as_bytes());
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        if out.stdout.is_empty() {
+            return Value::Null;
+        }
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["hookSpecificOutput"].take()
+    }
+
+    fn hook(&self, input: &Value) -> Value {
+        self.hook_with(Duration::from_mins(15), input)
+    }
+
+    fn event(&self, agent: &str, event: &str) -> Value {
+        self.hook(&json!({ "session_id": agent, "cwd": self.repo(), "hook_event_name": event }))
+    }
+
+    fn edit(&self, agent: &str, file: impl AsRef<Path>) -> Value {
+        self.hook(&edit(agent, &self.repo(), file.as_ref()))
+    }
+}
+
+fn edit(agent: &str, cwd: &Path, file: &Path) -> Value {
+    json!({
+        "session_id": agent, "cwd": cwd, "hook_event_name": "PreToolUse",
+        "tool_name": "Edit", "tool_input": { "file_path": file },
+    })
+}
+
+fn pipe(mut command: Command, input: &[u8]) -> Output {
+    let mut child = command.spawn().unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+fn denied(reply: &Value) -> bool {
+    reply["permissionDecision"] == "deny"
+}
+
+fn context(reply: &Value) -> &str {
+    reply["additionalContext"].as_str().unwrap_or_default()
+}
+
+#[test]
+fn exactly_one_of_many_racing_agents_gets_a_file() {
+    let sandbox = Sandbox::new();
+    for round in 0..5 {
+        let file = format!("{round}.rs");
+        let winners = thread::scope(|scope| {
+            let racers: Vec<_> = (0..16)
+                .map(|n| {
+                    let (sandbox, file) = (&sandbox, &file);
+                    scope.spawn(move || !denied(&sandbox.edit(&format!("race{n:04}"), file)))
+                })
+                .collect();
+            racers.into_iter().map(|r| r.join().unwrap()).filter(|&won| won).count()
+        });
+        assert_eq!(winners, 1, "round {round}");
+    }
+}
+
+#[test]
+fn a_claim_blocks_others_until_the_session_ends() {
+    let sandbox = Sandbox::new();
+    assert!(sandbox.edit("alpha", "a.rs").is_null());
+    assert!(sandbox.edit("alpha", "a.rs").is_null());
+    let reply = sandbox.edit("beta", "a.rs");
+    assert!(denied(&reply));
+    assert!(
+        reply["permissionDecisionReason"]
+            .as_str()
+            .unwrap()
+            .contains("a.rs is claimed by agent alpha")
+    );
+
+    sandbox.event("alpha", "SessionEnd");
+    assert!(sandbox.edit("beta", "a.rs").is_null());
+}
+
+#[test]
+fn an_abandoned_claim_lapses() {
+    let sandbox = Sandbox::new();
+    let ttl = Duration::from_secs(1);
+    sandbox.hook_with(ttl, &edit("crashed", &sandbox.repo(), Path::new("a.rs")));
+    assert!(denied(&sandbox.edit("beta", "a.rs")));
+    thread::sleep(ttl + Duration::from_millis(200));
+    assert!(!denied(&sandbox.edit("beta", "a.rs")));
+}
+
+#[test]
+fn another_worktree_is_warned_once_and_not_blocked() {
+    let sandbox = Sandbox::new();
+    sandbox.git(&["worktree", "add", "-q", "../linked"]);
+    let linked = sandbox.root.path().join("linked");
+    sandbox.edit("alpha", "a.rs");
+    let input = edit("beta", &linked, Path::new("a.rs"));
+    assert!(context(&sandbox.hook(&input)).contains("another worktree: a.rs by alpha"));
+    assert!(sandbox.hook(&input).is_null());
+}
+
+#[test]
+fn a_codex_patch_claims_every_file_or_none() {
+    let sandbox = Sandbox::new();
+    sandbox.edit("alpha", "b.rs");
+    let patch = |files: [&str; 2]| {
+        let command = files.map(|f| format!("*** Update File: {f}\n@@\n-x\n+y\n")).concat();
+        sandbox.hook(&json!({
+            "session_id": "codex", "cwd": sandbox.repo(), "hook_event_name": "PreToolUse",
+            "tool_name": "apply_patch", "tool_input": { "command": command },
+        }))
+    };
+    assert!(denied(&patch(["a.rs", "b.rs"])));
+    assert!(!sandbox.stdout(None, &["claims"]).contains("a.rs"));
+    assert!(!denied(&patch(["a.rs", "c.rs"])));
+    assert!(denied(&sandbox.edit("beta", "c.rs")));
+}
+
+#[test]
+fn files_are_recognized_from_outside_the_repository() {
+    let sandbox = Sandbox::new();
+    let file = Path::new("repo/new/deep/z.rs");
+    sandbox.hook(&edit("alpha", sandbox.root.path(), file));
+    assert!(denied(&sandbox.edit("beta", "new/deep/z.rs")));
+}
+
+#[test]
+fn messages_reach_each_other_agent_once() {
+    let sandbox = Sandbox::new();
+    sandbox.event("reader", "SessionStart");
+    thread::scope(|scope| {
+        for n in 0..40 {
+            let sandbox = &sandbox;
+            scope.spawn(move || sandbox.stdout(Some("writer"), &["post", "api", &format!("m{n}")]));
+        }
+    });
+    let all = sandbox.stdout(None, &["read", "--topic", "api", "--limit", "999"]);
+    assert_eq!(all.matches("[api/note] writer").count(), 40);
+
+    let reply = sandbox.event("reader", "UserPromptSubmit");
+    assert!(context(&reply).contains("(35 older unread not shown)"), "{reply}");
+    assert!(sandbox.event("reader", "UserPromptSubmit").is_null());
+
+    sandbox.stdout(Some("reader"), &["post", "api", "mine"]);
+    assert!(sandbox.event("reader", "PostToolUse").is_null());
+    sandbox.stdout(None, &["post", "api", "from a person"]);
+    assert!(context(&sandbox.event("reader", "PostToolUse")).contains("human: from a person"));
+}
+
+#[test]
+fn a_subagent_does_not_swallow_its_parents_messages() {
+    let sandbox = Sandbox::new();
+    sandbox.event("reader", "SessionStart");
+    sandbox.stdout(Some("writer"), &["post", "api", "hello"]);
+    let from_subagent = json!({
+        "session_id": "reader", "agent_id": "sub", "cwd": sandbox.repo(),
+        "hook_event_name": "PostToolUse",
+    });
+    assert!(sandbox.hook(&from_subagent).is_null());
+    assert!(context(&sandbox.event("reader", "PostToolUse")).contains("hello"));
+}
+
+#[test]
+fn replies_join_the_thread_they_answer() {
+    let sandbox = Sandbox::new();
+    sandbox.stdout(None, &["post", "api", "opener"]);
+    sandbox.stdout(None, &["post", "api", "first reply", "--thread", "1"]);
+    sandbox.stdout(None, &["post", "api", "reply to reply", "--thread", "2"]);
+    sandbox.stdout(None, &["post", "api", "unrelated", "--kind", "dead-end"]);
+    let thread = sandbox.stdout(None, &["read", "--thread", "1"]);
+    assert_eq!(thread.matches(" thread 1 ").count(), 3, "{thread}");
+    assert!(sandbox.stdout(None, &["search", "UNRELATED"]).contains("[api/dead-end]"));
+    assert!(!sandbox.cli(None, &["post", "api", "x", "--thread", "99"]).status.success());
+}
+
+#[test]
+fn only_the_holder_or_a_person_can_release_a_claim() {
+    let sandbox = Sandbox::new();
+    sandbox.stdout(Some("alpha"), &["claim", "a.rs", "b.rs"]);
+    assert!(!sandbox.cli(Some("beta"), &["claim", "a.rs"]).status.success());
+    assert!(!sandbox.cli(Some("beta"), &["release", "a.rs"]).status.success());
+    sandbox.stdout(Some("alpha"), &["release", "a.rs"]);
+    sandbox.stdout(None, &["release", "b.rs"]);
+    assert_eq!(sandbox.stdout(None, &["claims"]), "");
+}
+
+#[test]
+fn bad_input_never_blocks_an_edit() {
+    let sandbox = Sandbox::new();
+    let mut command = sandbox.command(None);
+    command.arg("hook");
+    assert_eq!(pipe(command, b"not json").status.code(), Some(1));
+    assert!(sandbox.event("alpha", "SomethingNew").is_null());
+    let odd = json!({
+        "session_id": "alpha", "cwd": sandbox.repo(), "hook_event_name": "PostToolUse",
+        "tool_name": "mcp__x__y", "tool_input": { "file_path": ["a"], "command": 1 },
+    });
+    assert!(sandbox.hook(&odd).is_null());
+}
+
+#[cfg(unix)]
+#[test]
+fn the_database_is_private() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let sandbox = Sandbox::new();
+    sandbox.event("alpha", "SessionStart");
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!((mode(&sandbox.db()), mode(sandbox.db().parent().unwrap())), (0o600, 0o700));
+}

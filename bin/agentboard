@@ -1,0 +1,68 @@
+#!/bin/sh
+# Runs the prebuilt binary for this machine, downloading it on first use.
+# AGENTBOARD_MIRROR overrides the release URL.
+set -eu
+
+case $0 in
+  */*) root=${0%/*}/.. ;;
+  *) root=.. ;;
+esac
+bin=$root/.bin/agentboard
+
+fail() {
+  echo "agentboard: $*" >&2
+  exit 1
+}
+
+download() {
+  if command -v curl >/dev/null; then
+    curl -fsSL --retry 3 --connect-timeout 10 -o "$2" "$1"
+  else
+    wget -q -O "$2" "$1"
+  fi
+}
+
+checksum() {
+  if command -v sha256sum >/dev/null; then
+    sha256sum -c -
+  else
+    shasum -a 256 -c -
+  fi
+}
+
+fetch() {
+  case $(uname -m) in
+    x86_64 | amd64) arch=x86_64 ;;
+    aarch64 | arm64) arch=aarch64 ;;
+    *) fail "no prebuilt binary for $(uname -m)" ;;
+  esac
+  case $(uname -s) in
+    Linux) target=$arch-unknown-linux-musl ;;
+    Darwin) target=$arch-apple-darwin ;;
+    MINGW* | MSYS* | CYGWIN*) target=$arch-pc-windows-msvc ;;
+    *) fail "no prebuilt binary for $(uname -s)" ;;
+  esac
+  version=$(sed -n 's/^ *"version": "\(.*\)".*/\1/p' "$root/.claude-plugin/plugin.json")
+  url=${AGENTBOARD_MIRROR:-https://github.com/MGross21/agentboard/releases/download/v$version}
+  archive=agentboard-$target.tar.gz
+
+  mkdir -p "$root/.bin"
+  tmp=$(mktemp -d "$root/.bin/fetch.XXXXXX")
+  trap 'rm -rf "$tmp"' EXIT
+  (
+    cd "$tmp"
+    for file in "$archive" SHA256SUMS; do
+      download "$url/$file" "$file" || fail "cannot download $url/$file"
+    done
+    grep "$archive\$" SHA256SUMS | checksum >/dev/null || fail "checksum mismatch for $archive"
+    tar -xzf "$archive"
+  )
+  for file in "$tmp"/agentboard "$tmp"/agentboard.exe; do
+    if [ -f "$file" ]; then mv -f "$file" "$root/.bin/"; fi
+  done
+  rm -rf "$tmp"
+  trap - EXIT
+}
+
+[ -x "$bin" ] || fetch
+exec "$bin" "$@"

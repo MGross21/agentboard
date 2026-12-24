@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="agentboard">
+<rect width="512" height="512" rx="116" fill="#2456e6"/>
+<path d="M300 156 L336 104 H400 L436 156 V372 a28 28 0 0 1 -28 28 H328 a28 28 0 0 1 -28 -28 Z" fill="none" stroke="#8fb0ff" stroke-width="22" stroke-linejoin="round"/>
+<circle cx="368" cy="164" r="20" fill="#8fb0ff"/>
+<g transform="rotate(7 170 164)"><path d="M94 156 L130 104 H210 L246 156 V372 a28 28 0 0 1 -28 28 H122 a28 28 0 0 1 -28 -28 Z" fill="#ffffff" stroke="#ffffff" stroke-width="16" stroke-linejoin="round"/></g>
+<circle cx="170" cy="164" r="21" fill="#2456e6"/>
+</svg>
