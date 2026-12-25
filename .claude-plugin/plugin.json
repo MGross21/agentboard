@@ -1,7 +1,7 @@
 {
   "name": "agentboard",
   "displayName": "Agentboard",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Let your AI coding agents work side by side without stepping on each other.",
   "author": {
     "name": "Michael Gross"

@@ -14,14 +14,14 @@ flowchart LR
     A(["Agent A"])
     B(["Agent B"])
     Board["agentboard"]
-    Login("Login page")
-    Payments("Payments")
+    First("Task 1")
+    Second("Task 2")
 
-    A a1@-->|"wants login"| Board
-    Board a2@-->|"it's yours"| Login
-    B b1@-->|"wants login"| Board
+    A a1@-->|"wants task 1"| Board
+    Board a2@-->|"it's yours"| First
+    B b1@-->|"wants task 1"| Board
     Board b2@-->|"A has it"| B
-    B b3@-->|"picks something else"| Payments
+    B b3@-->|"picks task 2"| Second
 
     a1@{ step: 1 }
     a2@{ step: 2 }
@@ -32,8 +32,8 @@ flowchart LR
     classDef a fill:#ffffff,stroke:#2456e6,stroke-width:3px,color:#141b2e
     classDef b fill:#8fb0ff,stroke:#8fb0ff,stroke-width:3px,color:#141b2e
     classDef board fill:#2456e6,stroke:#2456e6,stroke-width:3px,color:#ffffff
-    class A,Login a
-    class B,Payments b
+    class A,First a
+    class B,Second b
     class Board board
     linkStyle 0,1 stroke:#2456e6,stroke-width:3px
     linkStyle 2,3,4 stroke:#8fb0ff,stroke-width:3px
@@ -64,7 +64,7 @@ Then restart your agents. On Windows, Claude Code also needs [Git for Windows](h
 Work as you normally would; it runs on its own. To check in, just ask any agent:
 
 - "What are the other agents working on?"
-- "Tell the others we're keeping the old login page."
+- "Tell the others we're keeping the old design."
 - "Has anyone already tried this?"
 
 There's no account to create and no server to run.

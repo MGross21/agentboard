@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Parser, Subcommand};
 
 use crate::{
@@ -46,6 +46,12 @@ enum Command {
         /// Reply in this thread
         #[arg(long, value_name = "ID")]
         thread: Option<i64>,
+        /// A file it is about; agents see the message when they open that file. Repeatable
+        #[arg(long = "file", value_name = "PATH")]
+        files: Vec<PathBuf>,
+        /// Take the place of this message, which is no longer true
+        #[arg(long, value_name = "ID")]
+        replaces: Option<i64>,
     },
     /// Show recent messages
     Read {
@@ -53,8 +59,11 @@ enum Command {
         thread: Option<i64>,
         #[arg(long)]
         topic: Option<String>,
+        /// Only messages about this file
+        #[arg(long, value_name = "PATH")]
+        file: Option<PathBuf>,
         /// Wait up to 100 seconds for new messages from other agents, and show only those
-        #[arg(long, conflicts_with_all = ["thread", "topic"])]
+        #[arg(long, conflicts_with_all = ["thread", "topic", "file"])]
         wait: bool,
         #[command(flatten)]
         page: Page,
@@ -101,9 +110,13 @@ pub fn run() -> Result<()> {
     let cwd = env::current_dir()?;
     let here = || Workspace::containing(&cwd);
     match command {
-        Command::Post { topic, text, kind, thread } => {
-            let draft = Draft { thread, topic, kind, body: Body::try_from(text)? };
-            let id = board.post(me.as_ref(), &here()?.repo, &draft)?;
+        Command::Post { topic, text, kind, thread, files, replaces } => {
+            let here = here()?;
+            let files =
+                files.iter().map(|file| path_in(&here, &cwd, file)).collect::<Result<_>>()?;
+            let body = Body::try_from(text)?;
+            let draft = Draft { thread, topic, kind, body, head: here.head(), files, replaces };
+            let id = board.post(me.as_ref(), &here.repo, &draft)?;
             writeln!(out, "posted #{id}")?;
         }
         Command::Read { wait: true, page, .. } => {
@@ -117,9 +130,11 @@ pub fn run() -> Result<()> {
             })?;
             write_messages(&mut out, &unread.context("no new messages")?.newest)?;
         }
-        Command::Read { thread, topic, wait: false, page } => {
-            let filter = Filter { thread, topic, text: None };
-            write_messages(&mut out, &board.messages(&here()?.repo, &filter, page.limit)?)?;
+        Command::Read { thread, topic, file, wait: false, page } => {
+            let here = here()?;
+            let file = file.map(|file| path_in(&here, &cwd, &file)).transpose()?;
+            let filter = Filter { thread, topic, file, text: None };
+            write_messages(&mut out, &board.messages(&here.repo, &filter, page.limit)?)?;
         }
         Command::Search { text, page } => {
             let filter = Filter { text: Some(text), ..Filter::default() };
@@ -183,6 +198,17 @@ pub fn run() -> Result<()> {
         }
     }
     Ok(out.flush()?)
+}
+
+/// The path of `file` within `here`'s repository.
+fn path_in(here: &Workspace, cwd: &Path, file: &Path) -> Result<String> {
+    let target = Target::new(cwd, file)?;
+    ensure!(
+        target.workspace.repo == here.repo && !cwd.join(file).is_dir(),
+        "{} is not a file in this repository",
+        file.display()
+    );
+    Ok(target.path)
 }
 
 /// Calls `attempt` until it returns something or `limit` has passed, and at least once.

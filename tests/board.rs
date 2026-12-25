@@ -96,6 +96,17 @@ impl Sandbox {
         self.hook(&json!({ "session_id": agent, "cwd": self.repo(), "hook_event_name": event }))
     }
 
+    fn tool(&self, agent: &str, event: &str, tool: &str, input: &Value) -> Value {
+        self.hook(&json!({
+            "session_id": agent, "cwd": self.repo(), "hook_event_name": event,
+            "tool_name": tool, "tool_input": input,
+        }))
+    }
+
+    fn open(&self, agent: &str, file: &str) -> Value {
+        self.tool(agent, "PostToolUse", "Read", &json!({ "file_path": file }))
+    }
+
     fn edit(&self, agent: &str, file: impl AsRef<Path>) -> Value {
         self.hook(&edit(agent, &self.repo(), file.as_ref()))
     }
@@ -292,9 +303,9 @@ fn messages_reach_each_other_agent_once() {
     sandbox.stdout(Some("reader"), &["post", "api", "mine"]);
     assert!(sandbox.event("reader", "PostToolUse").is_null());
     sandbox.stdout(None, &["post", "api", "from a person"]);
-    assert!(
-        context(&sandbox.event("reader", "PostToolUse")).contains("human, just now: from a person")
-    );
+    let reply = sandbox.event("reader", "PostToolUse");
+    assert!(context(&reply).contains("human, just now, "), "{reply}");
+    assert!(context(&reply).contains(": from a person"), "{reply}");
 }
 
 #[test]
@@ -321,6 +332,93 @@ fn replies_join_the_thread_they_answer() {
     assert_eq!(thread.matches(" thread 1 ").count(), 3, "{thread}");
     assert!(sandbox.stdout(None, &["search", "UNRELATED"]).contains("[api/dead-end]"));
     assert!(!sandbox.cli(None, &["post", "api", "x", "--thread", "99"]).status.success());
+}
+
+#[test]
+fn notes_record_the_branch_and_commit() {
+    let sandbox = Sandbox::new();
+    sandbox.git(&["checkout", "-q", "-b", "feat/x"]);
+    sandbox.stdout(None, &["post", "api", "x"]);
+    let shown = sandbox.stdout(None, &["read"]);
+    let id = shown.split_once("feat/x@").unwrap().1.lines().next().unwrap();
+    sandbox.git(&["cat-file", "-e", id]);
+}
+
+#[test]
+fn notes_about_a_file_appear_once_when_it_is_opened() {
+    let sandbox = Sandbox::new();
+    for n in 0..5 {
+        sandbox.stdout(Some("writer"), &["post", "api", &format!("m{n}"), "--file", "src/a.rs"]);
+    }
+    sandbox.event("late", "SessionStart");
+    assert!(sandbox.open("late", "src/b.rs").is_null());
+    let reply = sandbox.open("late", "src/a.rs");
+    let text = context(&reply);
+    assert!(
+        text.contains("notes about src/a.rs") && text.contains("(2 older not shown)"),
+        "{text}"
+    );
+    assert!(text.contains("m4") && text.contains("m2") && !text.contains("m1"), "{text}");
+    assert!(sandbox.open("late", "src/a.rs").is_null());
+    assert!(sandbox.open("writer", "src/a.rs").is_null());
+
+    let from_subagent = json!({
+        "session_id": "late", "agent_id": "sub", "cwd": sandbox.repo(),
+        "hook_event_name": "PostToolUse", "tool_name": "Read",
+        "tool_input": { "file_path": "src/a.rs" },
+    });
+    assert!(context(&sandbox.hook(&from_subagent)).contains("m4"));
+    assert!(sandbox.hook(&from_subagent).is_null());
+
+    assert_eq!(sandbox.stdout(None, &["read", "--file", "src/a.rs"]).matches('#').count(), 5);
+    assert_eq!(sandbox.stdout(None, &["read", "--file", "src/b.rs"]), "");
+    assert!(!sandbox.cli(None, &["post", "api", "x", "--file", "../out.rs"]).status.success());
+    assert!(!sandbox.cli(None, &["post", "api", "x", "--file", "."]).status.success());
+}
+
+#[test]
+fn a_note_already_delivered_is_not_repeated_when_its_file_is_opened() {
+    let sandbox = Sandbox::new();
+    sandbox.event("reader", "SessionStart");
+    sandbox.stdout(Some("writer"), &["post", "api", "hello", "--file", "a.rs"]);
+    let reply = sandbox.open("reader", "a.rs");
+    assert_eq!(context(&reply).matches("hello").count(), 1, "{reply}");
+    assert!(sandbox.open("reader", "a.rs").is_null());
+}
+
+#[test]
+fn a_replaced_note_shows_only_in_its_thread() {
+    let sandbox = Sandbox::new();
+    sandbox.event("reader", "SessionStart");
+    sandbox.stdout(Some("writer"), &["post", "api", "use cents", "--file", "a.rs"]);
+    sandbox.stdout(Some("other"), &["post", "api", "use euros", "--replaces", "1"]);
+
+    for reply in [sandbox.event("reader", "PostToolUse"), sandbox.open("late", "a.rs")] {
+        let text = context(&reply);
+        assert!(text.contains("use euros") && !text.contains("use cents"), "{text}");
+    }
+    assert!(!sandbox.stdout(None, &["read"]).contains("use cents"));
+    assert_eq!(sandbox.stdout(None, &["search", "cents"]), "");
+    let thread = sandbox.stdout(None, &["read", "--thread", "1"]);
+    assert!(thread.contains("replaced by #2") && thread.contains("use euros"), "{thread}");
+
+    let again = sandbox.cli(Some("other"), &["post", "api", "x", "--replaces", "1"]);
+    assert!(String::from_utf8_lossy(&again.stderr).contains("already replaced by #2"));
+    sandbox.stdout(None, &["post", "api", "from a person"]);
+    assert!(!sandbox.cli(Some("other"), &["post", "api", "x", "--replaces", "3"]).status.success());
+}
+
+#[test]
+fn edit_tools_from_other_servers_claim_local_files() {
+    let sandbox = Sandbox::new();
+    fs::write(sandbox.repo().join("a.rs"), "").unwrap();
+    sandbox.edit("alpha", "a.rs");
+    let edit = |tool, input: Value| sandbox.tool("beta", "PreToolUse", tool, &input);
+    assert!(denied(&edit("mcp__filesystem__edit_file", json!({ "path": "a.rs" }))));
+    assert!(denied(&edit("mcp__serena__replace_symbol_body", json!({ "relative_path": "a.rs" }))));
+    assert!(edit("mcp__plugin_region-edit_region-edit__edit", json!({ "path": "a.rs" })).is_null());
+    assert!(edit("mcp__remote__write_page", json!({ "path": "wiki/home" })).is_null());
+    assert!(!sandbox.stdout(None, &["claims"]).contains("wiki"));
 }
 
 #[test]

@@ -1,21 +1,25 @@
 use std::{
+    fmt::Write,
     fs::{DirBuilder, File, OpenOptions},
     io,
     path::Path,
     time::Duration,
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior, params,
 };
 
 use crate::{
     model::{AgentId, Body, Kind, Timestamp},
-    workspace::{Target, Workspace},
+    workspace::{Head, Target, Workspace},
 };
 
+/// Every agentboard refuses a database with a different version.
 const SCHEMA_VERSION: i64 = 1;
+/// Kept in `application_id`. Counts additions that older agentboards can ignore.
+const SCHEMA_REVISION: i64 = 1;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
 const FORGET_AGENTS_AFTER: Duration = Duration::from_hours(30 * 24);
 
@@ -44,6 +48,22 @@ CREATE TABLE claims(
 CREATE INDEX claims_agent ON claims(agent);
 ";
 
+/// `shown` records which notes about files an agent has seen; `reader` is the subagent, or empty.
+const REVISION_1: &str = "
+ALTER TABLE messages ADD COLUMN branch TEXT;
+ALTER TABLE messages ADD COLUMN commit_id TEXT;
+ALTER TABLE messages ADD COLUMN replaced_by INTEGER REFERENCES messages(id);
+CREATE TABLE message_files(
+  repo TEXT NOT NULL, path TEXT NOT NULL, message INTEGER NOT NULL REFERENCES messages(id),
+  PRIMARY KEY(repo, path, message)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX message_files_message ON message_files(message);
+CREATE TABLE shown(
+  agent TEXT NOT NULL, reader TEXT NOT NULL, message INTEGER NOT NULL,
+  PRIMARY KEY(agent, reader, message)
+) STRICT, WITHOUT ROWID;
+";
+
 #[derive(Debug)]
 pub struct Message {
     pub id: i64,
@@ -55,10 +75,14 @@ pub struct Message {
     pub author: Option<AgentId>,
     pub body: String,
     pub at: Timestamp,
+    pub head: Head,
+    pub replaced_by: Option<i64>,
 }
 
 impl Message {
-    const COLUMNS: &str = "id, COALESCE(thread, id), topic, kind, author, body, at";
+    const COLUMNS: &str = "id, COALESCE(thread, id), topic, kind, author, body, at, branch, \
+                           commit_id, replaced_by";
+    const COMMIT_CHARS: usize = 8;
 
     fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
         Ok(Self {
@@ -69,14 +93,27 @@ impl Message {
             author: row.get(4)?,
             body: row.get(5)?,
             at: row.get(6)?,
+            head: Head { branch: row.get(7)?, commit: row.get(8)? },
+            replaced_by: row.get(9)?,
         })
     }
 
     /// Everything but the body, on one line.
     pub fn header(&self, now: Timestamp) -> String {
-        let Self { id, thread, topic, kind, author, at, .. } = self;
+        let Self { id, thread, topic, kind, author, at, head, replaced_by, .. } = self;
         let author = author.as_ref().map_or("human", AgentId::short);
-        format!("#{id} thread {thread} [{topic}/{kind}] {author}, {}", at.age(now))
+        let mut line = format!("#{id} thread {thread} [{topic}/{kind}] {author}, {}", at.age(now));
+        let commit = head.commit.as_ref().map(|id| &id[..Self::COMMIT_CHARS.min(id.len())]);
+        match (&head.branch, commit) {
+            (Some(branch), Some(commit)) => line.extend([", ", branch, "@", commit]),
+            (Some(name), None) => line.extend([", ", name]),
+            (None, Some(commit)) => line.extend([", ", commit]),
+            (None, None) => {}
+        }
+        if let Some(newer) = replaced_by {
+            let _ = write!(line, ", replaced by #{newer}");
+        }
+        line
     }
 }
 
@@ -87,15 +124,23 @@ pub struct Draft {
     pub topic: String,
     pub kind: Kind,
     pub body: Body,
+    pub head: Head,
+    /// Paths within the checkout.
+    pub files: Vec<String>,
+    /// The message this makes obsolete.
+    pub replaces: Option<i64>,
 }
 
-/// Conditions that must all hold; `None` matches everything.
+/// Conditions that must all hold; `None` matches everything. Replaced messages are left out unless
+/// a thread is named.
 #[derive(Debug, Default)]
 pub struct Filter {
     pub thread: Option<i64>,
     pub topic: Option<String>,
     /// Matched ignoring ASCII case.
     pub text: Option<String>,
+    /// Path within the checkout.
+    pub file: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -148,7 +193,7 @@ impl Board {
     /// `ttl` is how long claims outlive their holder's last activity.
     pub fn open(path: &Path, ttl: Duration) -> Result<Self> {
         let db = match connect(path) {
-            Ok(db) if schema_version(&db)? == SCHEMA_VERSION => db,
+            Ok(db) if is_current(&db)? => db,
             _ => create(path).with_context(|| format!("cannot open {}", path.display()))?,
         };
         Ok(Self { db, ttl })
@@ -193,15 +238,23 @@ impl Board {
             "UPDATE agents SET seen = ?1 WHERE id = ?2 AND seen > ?1",
             params![now - self.ttl, agent],
         )?;
-        tx.execute("DELETE FROM agents WHERE seen < ?1", params![now - FORGET_AGENTS_AFTER])?;
+        let forgotten =
+            tx.execute("DELETE FROM agents WHERE seen < ?1", params![now - FORGET_AGENTS_AFTER])?;
+        if forgotten > 0 {
+            tx.execute("DELETE FROM shown WHERE agent NOT IN (SELECT id FROM agents)", [])?;
+        }
         Ok(tx.commit()?)
     }
 
     /// `author` is `None` for the person at the keyboard.
     pub fn post(&mut self, author: Option<&AgentId>, repo: &str, draft: &Draft) -> Result<i64> {
         let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(old) = draft.replaces {
+            check_replaceable(&tx, author, repo, old)?;
+        }
         let thread: Option<i64> = draft
             .thread
+            .or(draft.replaces)
             .map(|id| {
                 tx.query_row(
                     "SELECT COALESCE(thread, id) FROM messages WHERE id = ?1 AND repo = ?2",
@@ -213,11 +266,37 @@ impl Board {
             })
             .transpose()?;
         tx.execute(
-            "INSERT INTO messages(repo, thread, topic, kind, author, body, at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![repo, thread, draft.topic, draft.kind, author, draft.body, Timestamp::now()],
+            "INSERT INTO messages(repo, thread, topic, kind, author, body, at, branch, commit_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                repo,
+                thread,
+                draft.topic,
+                draft.kind,
+                author,
+                draft.body,
+                Timestamp::now(),
+                draft.head.branch,
+                draft.head.commit
+            ],
         )?;
         let id = tx.last_insert_rowid();
+        for file in &draft.files {
+            tx.execute(
+                "INSERT OR IGNORE INTO message_files(repo, path, message) VALUES (?1, ?2, ?3)",
+                params![repo, file, id],
+            )?;
+        }
+        if let Some(old) = draft.replaces {
+            tx.execute("UPDATE messages SET replaced_by = ?1 WHERE id = ?2", params![id, old])?;
+            if draft.files.is_empty() {
+                tx.execute(
+                    "INSERT INTO message_files(repo, path, message)
+                     SELECT repo, path, ?1 FROM message_files WHERE message = ?2",
+                    params![id, old],
+                )?;
+            }
+        }
         tx.commit()?;
         Ok(id)
     }
@@ -226,14 +305,17 @@ impl Board {
     pub fn messages(&self, repo: &str, filter: &Filter, limit: u32) -> Result<Vec<Message>> {
         let mut query = self.db.prepare(&format!(
             "SELECT {} FROM messages
-             WHERE repo = ?1 AND (?2 IS NULL OR id = ?2 OR thread = ?2)
+             WHERE repo = ?1
+               AND CASE WHEN ?2 IS NULL THEN replaced_by IS NULL ELSE ?2 IN (id, thread) END
                AND (?3 IS NULL OR topic = ?3)
                AND (?4 IS NULL OR instr(lower(body), lower(?4)))
-             ORDER BY id DESC LIMIT ?5",
+               AND (?5 IS NULL OR id IN
+                 (SELECT message FROM message_files WHERE repo = ?1 AND path = ?5))
+             ORDER BY id DESC LIMIT ?6",
             Message::COLUMNS
         ))?;
         let rows = query.query_map(
-            params![repo, filter.thread, filter.topic, filter.text, limit],
+            params![repo, filter.thread, filter.topic, filter.text, filter.file, limit],
             Message::from_row,
         )?;
         oldest_first(rows)
@@ -349,7 +431,8 @@ impl Session<'_> {
             .execute("UPDATE agents SET cursor = ?1 WHERE id = ?2", params![last, self.agent])?;
 
         let total: u32 = self.tx.query_row(
-            "SELECT COUNT(*) FROM messages WHERE repo = ?1 AND id > ?2 AND author IS NOT ?3",
+            "SELECT COUNT(*) FROM messages
+             WHERE repo = ?1 AND id > ?2 AND author IS NOT ?3 AND replaced_by IS NULL",
             params![self.repo, cursor, self.agent],
             |r| r.get(0),
         )?;
@@ -357,13 +440,56 @@ impl Session<'_> {
             return Ok(None);
         }
         let mut query = self.tx.prepare(&format!(
-            "SELECT {} FROM messages WHERE repo = ?1 AND id > ?2 AND author IS NOT ?3
+            "SELECT {} FROM messages
+             WHERE repo = ?1 AND id > ?2 AND author IS NOT ?3 AND replaced_by IS NULL
              ORDER BY id DESC LIMIT ?4",
             Message::COLUMNS
         ))?;
         let rows =
             query.query_map(params![self.repo, cursor, self.agent, limit], Message::from_row)?;
-        Ok(Some(Unread { omitted: total.saturating_sub(limit), newest: oldest_first(rows)? }))
+        let newest = oldest_first(rows)?;
+        for message in &newest {
+            self.tx.execute(
+                "INSERT OR IGNORE INTO shown(agent, reader, message)
+                 SELECT DISTINCT ?1, '', message FROM message_files WHERE message = ?2",
+                params![self.agent, message.id],
+            )?;
+        }
+        Ok(Some(Unread { omitted: total.saturating_sub(limit), newest }))
+    }
+
+    /// Returns the newest `limit` messages from others about `target` that `reader` has not been
+    /// shown, and marks them all as shown. `reader` is the subagent, if any.
+    pub fn take_notes_about(
+        &self,
+        target: &Target,
+        reader: Option<&str>,
+        limit: u32,
+    ) -> Result<Option<Unread>> {
+        let Target { workspace: Workspace { repo, .. }, path } = target;
+        let reader = reader.unwrap_or_default();
+        let mut query = self.tx.prepare(&format!(
+            "SELECT {} FROM messages
+             WHERE id IN (SELECT message FROM message_files WHERE repo = ?1 AND path = ?2)
+               AND author IS NOT ?3 AND replaced_by IS NULL
+               AND id NOT IN (SELECT message FROM shown WHERE agent = ?3 AND reader = ?4)
+             ORDER BY id DESC",
+            Message::COLUMNS
+        ))?;
+        let rows = query.query_map(params![repo, path, self.agent, reader], Message::from_row)?;
+        let mut newest = oldest_first(rows)?;
+        if newest.is_empty() {
+            return Ok(None);
+        }
+        for message in &newest {
+            self.tx.execute(
+                "INSERT INTO shown(agent, reader, message) VALUES (?1, ?2, ?3)",
+                params![self.agent, reader, message.id],
+            )?;
+        }
+        let omitted = newest.len().saturating_sub(limit as usize);
+        newest.drain(..omitted);
+        Ok(Some(Unread { omitted: u32::try_from(omitted)?, newest }))
     }
 
     pub fn commit(self) -> Result<()> {
@@ -382,6 +508,35 @@ fn connect(path: &Path) -> rusqlite::Result<Connection> {
 
 fn schema_version(db: &Connection) -> rusqlite::Result<i64> {
     db.pragma_query_value(None, "user_version", |r| r.get(0))
+}
+
+fn schema_revision(db: &Connection) -> rusqlite::Result<i64> {
+    db.pragma_query_value(None, "application_id", |r| r.get(0))
+}
+
+fn is_current(db: &Connection) -> rusqlite::Result<bool> {
+    Ok(schema_version(db)? == SCHEMA_VERSION && schema_revision(db)? >= SCHEMA_REVISION)
+}
+
+fn check_replaceable(
+    tx: &Transaction<'_>,
+    author: Option<&AgentId>,
+    repo: &str,
+    id: i64,
+) -> Result<()> {
+    let (by, replaced_by): (Option<AgentId>, Option<i64>) = tx
+        .query_row(
+            "SELECT author, replaced_by FROM messages WHERE id = ?1 AND repo = ?2",
+            params![id, repo],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
+        .with_context(|| format!("no message {id} in this repository"))?;
+    if let Some(newer) = replaced_by {
+        bail!("#{id} was already replaced by #{newer}");
+    }
+    ensure!(by.is_some() || author.is_none(), "#{id} is from the user; only they can replace it");
+    Ok(())
 }
 
 fn create(path: &Path) -> Result<Connection> {
@@ -410,6 +565,12 @@ fn create(path: &Path) -> Result<Connection> {
             found == SCHEMA_VERSION,
             "its format is version {found}, but this agentboard uses version {SCHEMA_VERSION}"
         );
+    }
+    if schema_revision(&db)? < SCHEMA_REVISION {
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(REVISION_1)?;
+        tx.pragma_update(None, "application_id", SCHEMA_REVISION)?;
+        tx.commit()?;
     }
     Ok(db)
 }
@@ -528,6 +689,27 @@ mod tests {
         };
         assert_eq!((count("claims"), count("agents")), (0, 2));
         assert_eq!(board.agents("/r/.git").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_board_from_before_file_notes_is_upgraded_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("board.db");
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch(SCHEMA).unwrap();
+        old.pragma_update(None, "user_version", SCHEMA_VERSION).unwrap();
+        let old_insert = "INSERT INTO messages(repo, thread, topic, kind, author, body, at)
+                          VALUES ('/r/.git', NULL, 't', 'note', NULL, 'old', 0)";
+        old.execute(old_insert, []).unwrap();
+
+        let boards: Vec<_> = std::thread::scope(|scope| {
+            let openers: Vec<_> = (0..8).map(|_| scope.spawn(|| Board::open(&path, TTL))).collect();
+            openers.into_iter().map(|o| o.join().unwrap().unwrap()).collect()
+        });
+        old.execute(old_insert, []).unwrap();
+        let notes = boards[0].messages("/r/.git", &Filter::default(), 9).unwrap();
+        assert_eq!(notes.len(), 2);
+        assert_eq!(notes[0].head, Head::default());
     }
 
     #[test]

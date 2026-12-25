@@ -14,6 +14,15 @@ pub struct Workspace {
     pub tree: String,
 }
 
+/// What was checked out, as far as it can be read without running git.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Head {
+    /// `None` when detached.
+    pub branch: Option<String>,
+    /// `None` before the first commit.
+    pub commit: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
     pub workspace: Workspace,
@@ -25,6 +34,10 @@ impl Workspace {
     pub fn containing(dir: &Path) -> Result<Self> {
         let (repo, tree) = locate(&dunce::canonicalize(dir)?)?;
         Ok(Self { repo: utf8(&repo)?, tree: utf8(&tree)? })
+    }
+
+    pub fn head(&self) -> Head {
+        read_head(Path::new(&self.repo), Path::new(&self.tree)).unwrap_or_default()
     }
 }
 
@@ -49,15 +62,7 @@ impl Target {
 /// Returns the shared git directory and the checkout root for a canonical directory.
 fn locate(dir: &Path) -> io::Result<(PathBuf, PathBuf)> {
     for tree in dir.ancestors() {
-        let dot_git = tree.join(".git");
-        let Ok(meta) = fs::metadata(&dot_git) else { continue };
-        let git_dir = if meta.is_dir() {
-            dot_git
-        } else {
-            let pointer = fs::read_to_string(&dot_git)?;
-            let Some(target) = pointer.strip_prefix("gitdir:") else { continue };
-            tree.join(target.trim())
-        };
+        let Some(git_dir) = git_dir(tree)? else { continue };
         if !git_dir.join("HEAD").exists() {
             continue;
         }
@@ -70,6 +75,42 @@ fn locate(dir: &Path) -> io::Result<(PathBuf, PathBuf)> {
         return Ok((dunce::canonicalize(common)?, tree.to_path_buf()));
     }
     Ok((dir.to_path_buf(), dir.to_path_buf()))
+}
+
+/// Where `tree/.git` is or points to.
+fn git_dir(tree: &Path) -> io::Result<Option<PathBuf>> {
+    let dot_git = tree.join(".git");
+    let Ok(meta) = fs::metadata(&dot_git) else { return Ok(None) };
+    if meta.is_dir() {
+        return Ok(Some(dot_git));
+    }
+    let pointer = fs::read_to_string(&dot_git)?;
+    Ok(pointer.strip_prefix("gitdir:").map(|target| tree.join(target.trim())))
+}
+
+fn read_head(repo: &Path, tree: &Path) -> Option<Head> {
+    let git_dir = git_dir(tree).ok()??;
+    let head = fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let Some(name) = head.trim().strip_prefix("ref: ") else {
+        return Some(Head { branch: None, commit: commit_id(&head) });
+    };
+    // Repositories using the reftable format keep this placeholder in `HEAD`.
+    let branch = name.strip_prefix("refs/heads/").filter(|&branch| branch != ".invalid")?;
+    let commit = match fs::read_to_string(repo.join(name)) {
+        Ok(id) => commit_id(&id),
+        Err(_) => fs::read_to_string(repo.join("packed-refs")).ok().and_then(|packed| {
+            packed.lines().find_map(|line| {
+                let (id, packed_name) = line.split_once(' ')?;
+                (packed_name == name).then(|| commit_id(id))?
+            })
+        }),
+    };
+    Some(Head { branch: Some(branch.to_owned()), commit })
+}
+
+fn commit_id(text: &str) -> Option<String> {
+    let id = text.trim();
+    (id.len() >= 40 && id.bytes().all(|b| b.is_ascii_hexdigit())).then(|| id.to_owned())
 }
 
 /// Like [`fs::canonicalize`], but trailing components may be missing.
@@ -140,6 +181,32 @@ mod tests {
         for dir in [&repo, &repo.join("a/b"), &root.join("linked"), &other, &other.join("sub")] {
             assert_agrees_with_git(dir);
         }
+    }
+
+    #[test]
+    fn reads_the_same_head_as_git() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, linked) = (tmp.path().join("repo"), tmp.path().join("linked"));
+        fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "feat/one"]);
+        let head = |dir: &Path| Workspace::containing(dir).unwrap().head();
+        let expect = |dir: &Path, branch: Option<&str>| {
+            let commit = git(dir, &["rev-parse", "HEAD"]).trim().to_owned();
+            let expected = Head { branch: branch.map(str::to_owned), commit: Some(commit) };
+            assert_eq!(head(dir), expected);
+        };
+        assert_eq!(head(&repo), Head { branch: Some("feat/one".to_owned()), commit: None });
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "x"]);
+        expect(&repo, Some("feat/one"));
+        git(&repo, &["worktree", "add", "-q", "-b", "two", "../linked"]);
+        git(&linked, &["commit", "-q", "--allow-empty", "-m", "y"]);
+        expect(&linked, Some("two"));
+        git(&repo, &["pack-refs", "--all"]);
+        expect(&repo, Some("feat/one"));
+        expect(&linked, Some("two"));
+        git(&repo, &["checkout", "-q", "--detach"]);
+        expect(&repo, None);
+        assert_eq!(head(tmp.path()), Head::default());
     }
 
     #[test]

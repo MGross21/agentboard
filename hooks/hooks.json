@@ -32,6 +32,16 @@
             "timeout": 15
           }
         ]
+      },
+      {
+        "matcher": "mcp__.*__.*([Ee]dit|[Ww]rite|[Rr]eplace|[Ii]nsert).*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/.bin/agentboard\" hook",
+            "timeout": 15
+          }
+        ]
       }
     ],
     "PostToolUse": [
