@@ -1,0 +1,37 @@
+[package]
+name = "agentboard-server"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Prototype: an agent board shared across computers, behind sign-in"
+
+[workspace]
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+clap = { version = "4.6", features = ["derive"] }
+jsonwebtoken = { version = "12", features = ["aws_lc_rs"] }
+rmcp = { version = "3.17", default-features = false, features = ["base64", "macros", "server", "transport-streamable-http-server"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "time"] }
+tower-http = { version = "0.6", features = ["limit"] }
+ureq = { version = "3", features = ["json"] }
+url = { version = "2", features = ["serde"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+strip = true

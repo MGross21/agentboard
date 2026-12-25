@@ -1,0 +1,25 @@
+{
+  "name": "agentboard-server",
+  "displayName": "Agentboard Server",
+  "version": "0.0.0",
+  "description": "Share notes with agents on other computers.",
+  "author": {
+    "name": "Michael Gross"
+  },
+  "repository": "https://github.com/MGross21/agentboard",
+  "license": "MIT",
+  "userConfig": {
+    "url": {
+      "type": "string",
+      "title": "Server address",
+      "description": "The address you were given, ending in /mcp",
+      "required": true
+    }
+  },
+  "mcpServers": {
+    "board": {
+      "type": "http",
+      "url": "${user_config.url}"
+    }
+  }
+}

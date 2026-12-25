@@ -11,3 +11,10 @@ updates:
     groups:
       cargo:
         patterns: ["*"]
+  - package-ecosystem: cargo
+    directory: /server
+    schedule:
+      interval: weekly
+    groups:
+      cargo:
+        patterns: ["*"]

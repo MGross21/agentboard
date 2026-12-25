@@ -1,0 +1,19 @@
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "mcp_tool",
+            "server": "plugin:agentboard-server:board",
+            "tool": "new_notes",
+            "input": {
+              "session": "${session_id}"
+            },
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}
